@@ -12,7 +12,10 @@ import {
   User as FirebaseUser
 } from 'firebase/auth';
 import { 
-  getFirestore, 
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc, 
   getDoc, 
   getDocs, 
@@ -22,7 +25,8 @@ import {
   collection, 
   query, 
   where, 
-  orderBy, 
+  orderBy,
+  limit,
   onSnapshot,
   getDocFromServer,
   writeBatch,
@@ -34,10 +38,129 @@ import { Product, Order, UserProfile, GatewaySettings, BrandSettings, AppNotific
 import { INITIAL_PRODUCTS } from './data/initialProducts';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createFirestoreInstance() {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 setPersistence(auth, browserLocalPersistence).catch(() => {});
 export const googleProvider = new GoogleAuthProvider();
+
+const CATALOG_CACHE_DB = 'unitworld_catalog_cache_v1';
+const CATALOG_CACHE_STORE = 'snapshots';
+const CATALOG_CACHE_KEY = 'products_v1';
+const CATALOG_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes fresh window
+const BRAND_CACHE_KEY = 'unitworld_brand_cache_v1';
+const GATEWAY_CACHE_KEY = 'unitworld_gateway_cache_v1';
+const SETTINGS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes fresh window
+const CONNECTION_TEST_FLAG = 'unitworld_conn_tested_v1';
+
+export function isQuotaExceededError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  const code = String((err as any)?.code || '').toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('quota exceeded') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('read limit')
+  );
+}
+
+let inFlightProductsFetch: Promise<Product[]> | null = null;
+let catalogCacheDbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openCatalogCacheDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !window.indexedDB) return Promise.resolve(null);
+  if (!catalogCacheDbPromise) {
+    catalogCacheDbPromise = new Promise((resolve) => {
+      try {
+        const req = window.indexedDB.open(CATALOG_CACHE_DB, 1);
+        req.onupgradeneeded = () => {
+          const idb = req.result;
+          if (!idb.objectStoreNames.contains(CATALOG_CACHE_STORE)) {
+            idb.createObjectStore(CATALOG_CACHE_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+  return catalogCacheDbPromise;
+}
+
+export async function readProductsCache(): Promise<{ products: Product[]; savedAt: number } | null> {
+  const idb = await openCatalogCacheDb();
+  if (!idb) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction([CATALOG_CACHE_STORE], 'readonly');
+      const req = tx.objectStore(CATALOG_CACHE_STORE).get(CATALOG_CACHE_KEY);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (val && Array.isArray(val.products) && val.products.length > 0 && typeof val.savedAt === 'number') {
+          resolve(val);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function writeProductsCache(products: Product[]): Promise<void> {
+  if (!Array.isArray(products) || products.length === 0) return;
+  const idb = await openCatalogCacheDb();
+  if (!idb) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = idb.transaction([CATALOG_CACHE_STORE], 'readwrite');
+      tx.objectStore(CATALOG_CACHE_STORE).put({ products, savedAt: Date.now() }, CATALOG_CACHE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function readJsonCache<T>(key: string, ttlMs: number): { value: T; fresh: boolean } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { value: T; savedAt: number };
+    if (parsed && parsed.value && typeof parsed.savedAt === 'number') {
+      return { value: parsed.value, fresh: Date.now() - parsed.savedAt < ttlMs };
+    }
+  } catch {}
+  return null;
+}
+
+function writeJsonCache<T>(key: string, value: T): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify({ value, savedAt: Date.now() }));
+  } catch {}
+}
 
 // One-way SHA-256 digests so no admin email or password is ever stored in plaintext in client bundles
 const ADMIN_EMAIL_HASH = 'b0ef5206e3968d427f8a7cfba4c1b980295bc909c22f398fddff11d42797af84';
@@ -239,17 +362,24 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-// 1. Connection test on boot
+// 1. Connection test on boot (at most once per browser session to conserve read quota)
 export async function testConnection(): Promise<boolean> {
   try {
+    if (typeof window !== 'undefined' && sessionStorage.getItem(CONNECTION_TEST_FLAG) === '1') {
+      return true;
+    }
     await getDocFromServer(doc(db, 'test', 'connection'));
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(CONNECTION_TEST_FLAG, '1');
+    }
     console.log('Unitworld Firestore connected successfully.');
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (isQuotaExceededError(error)) {
+      console.warn('Firestore daily read quota reached; using cached catalog data.');
+    } else if (error instanceof Error && error.message.includes('the client is offline')) {
       console.warn('Firebase client is offline, check network/firewall.');
     }
-    // Return true as long as initialization went through
     return true;
   }
 }
@@ -345,130 +475,127 @@ export async function syncAllProductsToDb(overwriteExisting = true): Promise<Pro
   }
 }
 
-export async function seedProductsIfEmpty(): Promise<Product[]> {
-  const path = 'products';
-  try {
-    const productsSnapshot = await getDocs(collection(db, path));
-
-    const initialIdsSet = new Set(INITIAL_PRODUCTS.map((p) => p.id));
-    let needsUpdate = false;
-    if (productsSnapshot.empty) {
-      needsUpdate = true;
-    } else {
-      const existingIds = new Set<string>();
-      productsSnapshot.forEach((d) => {
-        const raw = d.data() as Partial<Product>;
-        const data = { ...raw, id: raw.id || d.id } as Product;
-        existingIds.add(data.id);
-        if (isExcludedCatalogProduct(data)) {
-          return;
-        }
-        // Only check legacy triggers on built-in INITIAL_PRODUCTS IDs (never overwrite admin-created products!)
-        if (initialIdsSet.has(data.id)) {
-          if (data.id === 'prod-rawfood-yam-bundle' && data.images?.[0]?.includes('unsplash')) {
-            needsUpdate = true;
-          }
-          if (data.category === 'Fashion' && data.images?.[0]?.includes('unsplash')) {
-            needsUpdate = true;
-          }
-          if (
-            (data.seller && (data.seller.includes('Acourze') || data.seller !== 'Unitworld Sarl')) ||
-            (data.title && data.title.includes('Acourze')) ||
-            (data.description && (data.description.includes('Acourze') || data.description.includes('SETTLEMENT 1M'))) ||
-            Boolean(data.settlementFee)
-          ) {
-            needsUpdate = true;
-          }
-        }
-      });
-
-      // Seed if any built-in catalog items are missing from Firestore
-      if (
-        !existingIds.has('prod-indomie-chicken-carton') ||
-        !existingIds.has('prod-oraimo-powerbank-30000mah') ||
-        !existingIds.has('prod-binatone-rechargeable-fan') ||
-        !existingIds.has('prod-hair-luxury-5x5-bounce') ||
-        !existingIds.has('prod-hair-sdd-celebrity-fringe') ||
-        !existingIds.has('prod-morningfresh-lemon-1l')
-      ) {
-        needsUpdate = true;
-      }
-    }
-
-    if (needsUpdate) {
-      console.log('Updating built-in catalog in Firestore with direct Unitworld Sarl product details...');
-      return await syncAllProductsToDb(false);
-    }
-
-    const loaded: Product[] = [];
-    productsSnapshot.forEach((d) => {
-      const raw = d.data() as Partial<Product>;
-      const prod = { ...raw, id: raw.id || d.id } as Product;
-      if (isExcludedCatalogProduct(prod)) {
-        return;
-      }
-      if (prod.category === 'Health & Beauty') {
-        prod.category = 'Beauty & Personal Care';
-        updateDoc(d.ref, { category: 'Beauty & Personal Care' }).catch(() => {});
-      }
-      if (Array.isArray(prod.images)) {
-        prod.images = prod.images
-          .filter((img): img is string => typeof img === 'string' && img.length > 0)
-          .map((img: string) =>
-            img.startsWith('/src/assets/images/')
-              ? img.replace('/src/assets/images/', '/assets/images/')
-              : img
-          );
-      } else {
-        prod.images = [];
-      }
-      loaded.push(prod);
-    });
-
-    // Ensure all INITIAL_PRODUCTS are included even if not yet saved
-    const loadedIds = new Set(loaded.map(p => p.id));
-    for (const initProd of INITIAL_PRODUCTS) {
-      if (!loadedIds.has(initProd.id)) {
-        loaded.push(initProd);
-      }
-    }
-
-    return loaded;
-  } catch (err) {
-    console.warn('Database seeding notice (using in-memory fallback if guest):', err);
-    return INITIAL_PRODUCTS;
+function normalizeProductDoc(docId: string, raw: Partial<Product>): Product | null {
+  const prodId = typeof raw?.id === 'string' && raw.id.trim() ? raw.id : docId;
+  const prod = { ...raw, id: prodId } as Product;
+  if (isExcludedCatalogProduct(prod)) {
+    return null;
   }
+  if (prod.category === 'Health & Beauty') {
+    prod.category = 'Beauty & Personal Care';
+  }
+  if (Array.isArray(prod.images)) {
+    prod.images = prod.images
+      .filter((img): img is string => typeof img === 'string' && img.length > 0)
+      .map((img: string) =>
+        img.startsWith('/src/assets/images/')
+          ? img.replace('/src/assets/images/', '/assets/images/')
+          : img
+      );
+  } else {
+    prod.images = [];
+  }
+  if (Array.isArray(prod.videos)) {
+    prod.videos = prod.videos.filter((v): v is string => typeof v === 'string' && v.length > 0);
+  }
+  if (Array.isArray(prod.tags)) {
+    prod.tags = prod.tags.filter((t): t is string => typeof t === 'string');
+  }
+  return prod;
 }
 
-// Brand Settings Functions
-export async function getBrandSettings(): Promise<BrandSettings> {
+/**
+ * Quota-friendly single-fetch catalog loader:
+ * - Serves cached real Firestore products from IndexedDB when fresh (0 server reads).
+ * - Deduplicates concurrent calls.
+ * - Executes at most ONE bounded getDocs(limit(120)) on cache miss.
+ * - Never auto-writes/seeds on public page load.
+ * - On quota/network errors, preserves cached real products instead of wiping to defaults.
+ */
+export async function getProductsFromDb(options?: { forceRefresh?: boolean }): Promise<Product[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cached = await readProductsCache();
+
+  if (!forceRefresh && cached && Date.now() - cached.savedAt < CATALOG_CACHE_TTL_MS) {
+    return cached.products;
+  }
+
+  if (inFlightProductsFetch) {
+    return inFlightProductsFetch;
+  }
+
+  inFlightProductsFetch = (async () => {
+    try {
+      const snap = await getDocs(query(collection(db, 'products'), limit(120)));
+      const loaded: Product[] = [];
+      snap.forEach((d) => {
+        const normalized = normalizeProductDoc(d.id, d.data() as Partial<Product>);
+        if (normalized) loaded.push(normalized);
+      });
+
+      if (loaded.length > 0) {
+        const loadedIds = new Set(loaded.map((p) => p.id));
+        for (const initProd of INITIAL_PRODUCTS) {
+          if (!loadedIds.has(initProd.id)) {
+            loaded.push(initProd);
+          }
+        }
+        await writeProductsCache(loaded);
+        return loaded;
+      }
+
+      if (cached && cached.products.length > 0) {
+        return cached.products;
+      }
+      return INITIAL_PRODUCTS;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        console.warn('Firestore daily read limit reached — serving cached catalog.');
+      } else {
+        console.warn('Products fetch notice (using cached/fallback catalog):', err);
+      }
+      if (cached && cached.products.length > 0) {
+        return cached.products;
+      }
+      return INITIAL_PRODUCTS;
+    } finally {
+      inFlightProductsFetch = null;
+    }
+  })();
+
+  return inFlightProductsFetch;
+}
+
+export async function seedProductsIfEmpty(): Promise<Product[]> {
+  return getProductsFromDb();
+}
+
+// Brand Settings Functions (cached in localStorage for 30 min to reduce reads)
+export async function getBrandSettings(options?: { forceRefresh?: boolean }): Promise<BrandSettings> {
+  const cached = readJsonCache<BrandSettings>(BRAND_CACHE_KEY, SETTINGS_CACHE_TTL_MS);
+  if (!options?.forceRefresh && cached && cached.fresh) {
+    return cached.value;
+  }
   try {
     const snap = await getDoc(doc(db, 'settings', 'brand'));
     if (snap.exists()) {
       const data = snap.data() as BrandSettings;
-      // If the logo in settings is an old local asset or missing, update to user's Cloudinary logo
-      let changed = false;
       if (!data.logoUrl || data.logoUrl.includes('assets/images') || !data.logoUrl.includes('cloudinary.com')) {
         data.logoUrl = DEFAULT_BRAND_LOGO;
-        changed = true;
       }
       if (!data.supportPhone || data.supportPhone.includes('8648') || data.supportPhone.includes('800')) {
         data.supportPhone = '07070554285';
-        changed = true;
       }
       if (!data.whatsappNumber || data.whatsappNumber.includes('812 345 6789') || data.whatsappNumber.includes('8648')) {
         data.whatsappNumber = '07070554285';
-        changed = true;
       }
-      if (changed) {
-        saveBrandSettings(data).catch(() => {});
-      }
+      writeJsonCache(BRAND_CACHE_KEY, data);
       return data;
     }
   } catch (e) {
     console.warn('Brand settings read note:', e);
   }
-  return DEFAULT_BRAND_SETTINGS;
+  return cached?.value || DEFAULT_BRAND_SETTINGS;
 }
 
 export async function saveBrandSettings(settings: BrandSettings): Promise<void> {
@@ -481,6 +608,7 @@ export async function saveBrandSettings(settings: BrandSettings): Promise<void> 
       ...cleanSettings,
       updatedAt: new Date().toISOString()
     }, { merge: true });
+    writeJsonCache(BRAND_CACHE_KEY, settings);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -792,16 +920,22 @@ export async function saveUserProfile(profile: UserProfile): Promise<void> {
   }
 }
 
-export async function getGatewaySettings(): Promise<GatewaySettings> {
+export async function getGatewaySettings(options?: { forceRefresh?: boolean }): Promise<GatewaySettings> {
+  const cached = readJsonCache<GatewaySettings>(GATEWAY_CACHE_KEY, SETTINGS_CACHE_TTL_MS);
+  if (!options?.forceRefresh && cached && cached.fresh) {
+    return cached.value;
+  }
   try {
     const snap = await getDoc(doc(db, 'settings', 'gateway'));
     if (snap.exists()) {
-      return snap.data() as GatewaySettings;
+      const data = snap.data() as GatewaySettings;
+      writeJsonCache(GATEWAY_CACHE_KEY, data);
+      return data;
     }
   } catch (e) {
     console.warn('Settings read note:', e);
   }
-  return {
+  return cached?.value || {
     paystackPublicKey: '',
     paystackSecretKey: '',
     paystackEnabled: false,
@@ -821,6 +955,7 @@ export async function saveGatewaySettings(settings: GatewaySettings): Promise<vo
   const path = 'settings/gateway';
   try {
     await setDoc(doc(db, 'settings', 'gateway'), settings, { merge: true });
+    writeJsonCache(GATEWAY_CACHE_KEY, settings);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -867,7 +1002,7 @@ export async function uploadVideoChunksToDb(videoId: string, file: File): Promis
 
 export async function fetchVideoBlobFromDb(videoId: string): Promise<Blob | null> {
   try {
-    const q = query(collection(db, 'videoMedia'), where('videoId', '==', videoId));
+    const q = query(collection(db, 'videoMedia'), where('videoId', '==', videoId), limit(6));
     const snap = await getDocs(q);
     if (snap.empty) return null;
 
@@ -947,7 +1082,7 @@ export async function createServiceBookingInDb(booking: ServiceBooking): Promise
 export async function getServiceBookingsFromDb(): Promise<ServiceBooking[]> {
   const path = 'serviceBookings';
   try {
-    const snap = await getDocs(collection(db, path));
+    const snap = await getDocs(query(collection(db, path), limit(100)));
     const list: ServiceBooking[] = [];
     snap.forEach((docSnap) => {
       list.push(docSnap.data() as ServiceBooking);

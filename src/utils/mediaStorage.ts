@@ -13,6 +13,8 @@ const STORE_MEDIA = 'media_files';
 
 let dbInstance: IDBDatabase | null = null;
 const blobUrlCache = new Map<string, string>();
+const inFlightVideoFetches = new Map<string, Promise<string>>();
+const failedVideoUris = new Set<string>();
 
 /**
  * Initializes or returns the native IndexedDB instance
@@ -235,25 +237,44 @@ export async function resolveMediaUrl(uri: string): Promise<string> {
     return blobUrlCache.get(uri)!;
   }
 
-  const cachedBlob = await readBlobFromIndexedDb(uri);
-  if (cachedBlob) {
-    const url = URL.createObjectURL(cachedBlob);
-    blobUrlCache.set(uri, url);
-    return url;
+  if (failedVideoUris.has(uri)) {
+    return '';
   }
 
-  if (uri.startsWith('fs:video:')) {
-    const videoId = uri.slice('fs:video:'.length);
-    const remoteBlob = await fetchVideoBlobFromDb(videoId);
-    if (remoteBlob) {
-      await cacheBlobInIndexedDb(uri, remoteBlob, videoId);
-      const url = URL.createObjectURL(remoteBlob);
+  const pending = inFlightVideoFetches.get(uri);
+  if (pending) {
+    return pending;
+  }
+
+  const task = (async () => {
+    const cachedBlob = await readBlobFromIndexedDb(uri);
+    if (cachedBlob) {
+      const url = URL.createObjectURL(cachedBlob);
       blobUrlCache.set(uri, url);
       return url;
     }
-  }
 
-  return '';
+    if (uri.startsWith('fs:video:')) {
+      const videoId = uri.slice('fs:video:'.length);
+      const remoteBlob = await fetchVideoBlobFromDb(videoId);
+      if (remoteBlob) {
+        await cacheBlobInIndexedDb(uri, remoteBlob, videoId);
+        const url = URL.createObjectURL(remoteBlob);
+        blobUrlCache.set(uri, url);
+        return url;
+      }
+      failedVideoUris.add(uri);
+    }
+
+    return '';
+  })();
+
+  inFlightVideoFetches.set(uri, task);
+  try {
+    return await task;
+  } finally {
+    inFlightVideoFetches.delete(uri);
+  }
 }
 
 export interface ProcessedMediaItem {

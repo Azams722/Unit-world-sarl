@@ -19,12 +19,14 @@ import {
   Wrench
 } from 'lucide-react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { collection, onSnapshot, doc } from 'firebase/firestore';
+import { collection, onSnapshot, query, limit } from 'firebase/firestore';
 import { 
   auth, 
   db, 
   testConnection, 
-  seedProductsIfEmpty, 
+  getProductsFromDb,
+  writeProductsCache,
+  readProductsCache,
   syncAllProductsToDb,
   createProductInDb, 
   updateProductInDb, 
@@ -300,33 +302,28 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [activeToast, setActiveToast] = useState<AppNotification | null>(null);
 
-  // 1. Initial Connection and Firestore Seeding
+  // 1. Initial Connection and Quota-Optimized Firestore Load
   useEffect(() => {
+    let active = true;
     testConnection();
 
-    // Ensure database contains products and real images without overwriting newly created items
-    seedProductsIfEmpty().then((initial) => {
-      if (initial && initial.length > 0) {
-        setProducts((prev) => {
-          const merged = new Map<string, Product>();
-          initial.forEach((p) => merged.set(p.id, p));
-          prev.forEach((p) => {
-            const existing = merged.get(p.id);
-            if (!existing || new Date(p.updatedAt || 0).getTime() >= new Date(existing.updatedAt || 0).getTime()) {
-              merged.set(p.id, p);
-            }
-          });
-          return Array.from(merged.values());
-        });
+    // Hydrate instantly from last cached real Firestore catalog (prevents flicker & protects against quota hits)
+    readProductsCache().then((cached) => {
+      if (active && cached && cached.products.length > 0) {
+        setProducts(cached.products);
       }
     });
 
-    getGatewaySettings().then((settings) => {
-      if (settings) setGatewaySettings(settings);
+    // Single bounded fetch (serves IndexedDB cache if fresh -> 0 server reads on refreshes)
+    getProductsFromDb().then((loaded) => {
+      if (active && loaded && loaded.length > 0) {
+        setProducts(loaded);
+      }
     });
 
+    // Cached brand settings (30 min TTL)
     getBrandSettings().then((brand) => {
-      if (brand) setBrandSettings(brand);
+      if (active && brand) setBrandSettings(brand);
     });
 
     // Global keyboard shortcut (Ctrl+Shift+A) for staff admin portal
@@ -338,8 +335,62 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyShortcut);
 
-    // Real-time listener for products
-    const unsubProducts = onSnapshot(collection(db, 'products'), (snapshot) => {
+    // Auth state listener
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        const isAdmin = await isAuthorizedAdminEmail(user.email);
+        const profile = await getUserProfile(user.uid);
+        if (profile) {
+          const synced: UserProfile = { ...profile, role: isAdmin ? 'admin' : profile.role || 'customer' };
+          setCurrentUser(synced);
+          saveActiveSession(synced);
+          setUsers((prev) => {
+            const exists = prev.some((u) => u.uid === synced.uid);
+            return exists ? prev.map((u) => (u.uid === synced.uid ? synced : u)) : [synced, ...prev];
+          });
+        } else {
+          const userProfile: UserProfile = {
+            uid: user.uid,
+            email: user.email || '',
+            displayName: user.displayName || user.email?.split('@')[0] || 'Customer',
+            role: isAdmin ? 'admin' : 'customer',
+            mfaEnabled: false,
+            preferences: {
+              currency: 'NGN',
+              emailNotifications: true,
+              smsNotifications: true,
+              whatsappAlerts: true,
+            },
+            addresses: [],
+            createdAt: new Date().toISOString(),
+          };
+          setCurrentUser(userProfile);
+          saveActiveSession(userProfile);
+          saveUserProfile(userProfile);
+          setUsers((prev) => [userProfile, ...prev.filter((u) => u.uid !== userProfile.uid)]);
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      window.removeEventListener('keydown', handleKeyShortcut);
+      unsubAuth();
+    };
+  }, []);
+
+  // Load gateway settings only when checkout or admin portal is opened (saves reads for browsing visitors)
+  useEffect(() => {
+    if (!isCheckoutOpen && !isAdminOpen) return;
+    getGatewaySettings().then((settings) => {
+      if (settings) setGatewaySettings(settings);
+    });
+  }, [isCheckoutOpen, isAdminOpen]);
+
+  // Attach live products listener ONLY inside Admin Portal (avoids double-reading full catalog for every visitor)
+  useEffect(() => {
+    if (!isAdminOpen) return;
+    const unsubProducts = onSnapshot(query(collection(db, 'products'), limit(120)), (snapshot) => {
       if (!snapshot.empty) {
         const liveProducts: Product[] = [];
         snapshot.forEach((d) => {
@@ -385,14 +436,20 @@ export default function App() {
         });
         if (liveProducts.length > 0) {
           setProducts(liveProducts);
+          writeProductsCache(liveProducts);
         }
       }
     }, (err) => {
-      console.warn('Real-time products snapshot notice:', err);
+      console.warn('Admin live products snapshot notice:', err);
     });
+    return () => unsubProducts();
+  }, [isAdminOpen]);
 
-    // Real-time listener for orders
-    const unsubOrders = onSnapshot(collection(db, 'orders'), (snapshot) => {
+  // Attach orders listener ONLY when needed (Admin, Tracking, or Customer Dashboard)
+  useEffect(() => {
+    const shouldListenOrders = isAdminOpen || isTrackingOpen || isDashboardOpen || currentUser?.role === 'admin';
+    if (!shouldListenOrders) return;
+    const unsubOrders = onSnapshot(query(collection(db, 'orders'), limit(100)), (snapshot) => {
       if (!snapshot.empty) {
         const liveOrders: Order[] = [];
         snapshot.forEach((d) => liveOrders.push(d.data() as Order));
@@ -402,9 +459,13 @@ export default function App() {
     }, (err) => {
       console.warn('Real-time orders snapshot notice:', err);
     });
+    return () => unsubOrders();
+  }, [isAdminOpen, isTrackingOpen, isDashboardOpen, currentUser?.role]);
 
-    // Real-time listener for service bookings
-    const unsubBookings = onSnapshot(collection(db, 'serviceBookings'), (snapshot) => {
+  // Attach service bookings listener ONLY when Admin Portal is open or signed in as admin
+  useEffect(() => {
+    if (!isAdminOpen && currentUser?.role !== 'admin') return;
+    const unsubBookings = onSnapshot(query(collection(db, 'serviceBookings'), limit(100)), (snapshot) => {
       const liveBookings: ServiceBooking[] = [];
       snapshot.forEach((d) => liveBookings.push(d.data() as ServiceBooking));
       liveBookings.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
@@ -412,52 +473,8 @@ export default function App() {
     }, (err) => {
       console.warn('Service bookings snapshot notice:', err);
     });
-
-    // Auth state listener
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        const isAdmin = await isAuthorizedAdminEmail(user.email);
-        const profile = await getUserProfile(user.uid);
-        if (profile) {
-          const synced: UserProfile = { ...profile, role: isAdmin ? 'admin' : profile.role || 'customer' };
-          setCurrentUser(synced);
-          saveActiveSession(synced);
-          setUsers((prev) => {
-            const exists = prev.some((u) => u.uid === synced.uid);
-            return exists ? prev.map((u) => (u.uid === synced.uid ? synced : u)) : [synced, ...prev];
-          });
-        } else {
-          const userProfile: UserProfile = {
-            uid: user.uid,
-            email: user.email || '',
-            displayName: user.displayName || user.email?.split('@')[0] || 'Customer',
-            role: isAdmin ? 'admin' : 'customer',
-            mfaEnabled: false,
-            preferences: {
-              currency: 'NGN',
-              emailNotifications: true,
-              smsNotifications: true,
-              whatsappAlerts: true,
-            },
-            addresses: [],
-            createdAt: new Date().toISOString(),
-          };
-          setCurrentUser(userProfile);
-          saveActiveSession(userProfile);
-          saveUserProfile(userProfile);
-          setUsers((prev) => [userProfile, ...prev.filter((u) => u.uid !== userProfile.uid)]);
-        }
-      }
-    });
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyShortcut);
-      unsubProducts();
-      unsubOrders();
-      unsubBookings();
-      unsubAuth();
-    };
-  }, []);
+    return () => unsubBookings();
+  }, [isAdminOpen, currentUser?.role]);
 
   // Load admin & registered user directories only when signed in as an administrator
   useEffect(() => {
@@ -677,17 +694,27 @@ export default function App() {
         admins={admins}
         onCreateProduct={async (newProduct) => {
           await createProductInDb(newProduct);
-          setProducts((prev) => [newProduct, ...prev.filter((p) => p.id !== newProduct.id)]);
+          setProducts((prev) => {
+            const next = [newProduct, ...prev.filter((p) => p.id !== newProduct.id)];
+            writeProductsCache(next);
+            return next;
+          });
         }}
         onUpdateProduct={async (productId, updates) => {
           await updateProductInDb(productId, updates);
-          setProducts((prev) =>
-            prev.map((p) => (p.id === productId ? { ...p, ...updates } : p))
-          );
+          setProducts((prev) => {
+            const next = prev.map((p) => (p.id === productId ? { ...p, ...updates } : p));
+            writeProductsCache(next);
+            return next;
+          });
         }}
         onDeleteProduct={async (productId) => {
           await deleteProductFromDb(productId);
-          setProducts((prev) => prev.filter((p) => p.id !== productId));
+          setProducts((prev) => {
+            const next = prev.filter((p) => p.id !== productId);
+            writeProductsCache(next);
+            return next;
+          });
         }}
         onUpdateOrderStatus={updateOrderStatusInDb}
         onUpdateUser={async (updated) => {
@@ -705,6 +732,7 @@ export default function App() {
         onSyncCatalogToDb={async () => {
           const fresh = await syncAllProductsToDb(true);
           setProducts(fresh);
+          writeProductsCache(fresh);
         }}
         onAddAdmin={async (newAdmin) => {
           await addAdminToDb(newAdmin);
@@ -785,7 +813,11 @@ export default function App() {
           onUpdateProduct={async (updated) => {
             setProductPageProduct(updated);
             await updateProductInDb(updated.id, updated);
-            setProducts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            setProducts((prev) => {
+              const next = prev.map((p) => (p.id === updated.id ? updated : p));
+              writeProductsCache(next);
+              return next;
+            });
           }}
         />
       ) : (
