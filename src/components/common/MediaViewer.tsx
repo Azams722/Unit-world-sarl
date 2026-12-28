@@ -135,6 +135,8 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     <img
       src={effectiveSrc}
       alt={alt}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       className={className}
       onClick={onClick}

@@ -390,7 +390,7 @@ export default function App() {
   // Attach live products listener ONLY inside Admin Portal (avoids double-reading full catalog for every visitor)
   useEffect(() => {
     if (!isAdminOpen) return;
-    const unsubProducts = onSnapshot(query(collection(db, 'products'), limit(120)), (snapshot) => {
+    const unsubProducts = onSnapshot(query(collection(db, 'products'), limit(250)), (snapshot) => {
       if (!snapshot.empty) {
         const liveProducts: Product[] = [];
         snapshot.forEach((d) => {
@@ -427,7 +427,7 @@ export default function App() {
             id: prodId,
             images: normalizedImages,
             videos: Array.isArray(raw.videos)
-              ? raw.videos.filter((v): v is string => typeof v === 'string' && v.length > 0)
+              ? raw.videos.filter((v): v is string => typeof v === 'string' && v.length > 0 && !v.startsWith('idb:'))
               : undefined,
             tags: Array.isArray(raw.tags)
               ? raw.tags.filter((t): t is string => typeof t === 'string')

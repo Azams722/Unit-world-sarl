@@ -85,10 +85,10 @@ export const MediaUploaderModal: React.FC<MediaUploaderModalProps> = ({
         updatedAt: new Date().toISOString()
       };
 
-      setStatusMessage('Saving gallery to Firestore & device media vault...');
+      setStatusMessage('Saving Cloudinary media URLs to product...');
       await onUpdateProduct(updatedProduct);
 
-      setStatusMessage(`Successfully added ${processedCount} authentic media item(s) to ${currentProduct.title}!`);
+      setStatusMessage(`Successfully uploaded ${processedCount} media item(s) to Cloudinary for ${currentProduct.title}!`);
       setTimeout(() => {
         setStatusMessage(null);
         setUploadProgress(null);
@@ -128,10 +128,10 @@ export const MediaUploaderModal: React.FC<MediaUploaderModalProps> = ({
     if (!currentProduct) return;
     // Filters out AI generated assets from /src/assets/images or stock unsplash/mixkit
     const strictlyUserImages = (currentProduct.images || []).filter((u) => 
-      u.startsWith('data:image/') || u.startsWith('idb:') || u.includes('cloudinary.com/dgc6ootad/image/upload/v')
+      u.startsWith('data:image/') || u.startsWith('idb:') || u.includes('res.cloudinary.com/')
     );
     const strictlyUserVideos = (currentProduct.videos || []).filter((u) =>
-      u.startsWith('data:video/') || u.startsWith('idb:video:') || u.startsWith('fs:video:') || u.includes('cloudinary.com/dgc6ootad/video/upload/v')
+      u.startsWith('data:video/') || u.startsWith('idb:video:') || u.startsWith('fs:video:') || u.includes('res.cloudinary.com/')
     );
 
     if (strictlyUserImages.length === 0 && strictlyUserVideos.length === 0) {

@@ -69,6 +69,10 @@ import {
   recompressDataUrl,
   STORE_VIDEO_SECTIONS,
   MAX_VIDEO_SIZE_BYTES,
+  checkCloudinaryStatus,
+  isInlineDatabaseMedia,
+  migrateStoredMediaUrlToCloudinary,
+  CloudinaryStatus,
 } from '../../utils/mediaStorage';
 import { MediaViewer } from '../common/MediaViewer';
 import { MediaUploaderModal } from './MediaUploaderModal';
@@ -171,6 +175,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [mediaTabUploading, setMediaTabUploading] = useState(false);
   const [sectionVideoBusyKey, setSectionVideoBusyKey] = useState<string | null>(null);
   const [sectionVideoError, setSectionVideoError] = useState<string | null>(null);
+  const [cloudinaryStatus, setCloudinaryStatus] = useState<CloudinaryStatus | null>(null);
+  const [isMigratingToCloudinary, setIsMigratingToCloudinary] = useState(false);
+  const [migrationMessage, setMigrationMessage] = useState<string | null>(null);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'media' && !cloudinaryStatus) {
+      checkCloudinaryStatus().then(setCloudinaryStatus).catch(() => {});
+    }
+  }, [activeTab, cloudinaryStatus]);
 
   // User management states
   const [userSearch, setUserSearch] = useState('');
@@ -1648,7 +1662,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </h3>
                     </div>
                     <p className="text-xs text-slate-300 max-w-xl">
-                      Upload high-resolution WhatsApp vehicle pictures, fashion recordings, and raw foods. Photos are automatically compressed to ~120KB JPEG for fast database storage, and videos are streamed smoothly.
+                      Upload high-resolution product pictures and 2MB max videos. All new photos and videos go straight to <strong>Cloudinary CDN</strong> so Firestore stores only tiny URLs (cutting daily database reads by over 90%).
                     </p>
                   </div>
 
@@ -1663,6 +1677,194 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <span>Launch Batch Uploader Modal</span>
                   </button>
                 </div>
+
+                {/* Cloudinary CDN Status & 1-Click Legacy Migration */}
+                {(() => {
+                  const productsNeedingMigration = products.filter(
+                    (p) =>
+                      (p.images || []).some(isInlineDatabaseMedia) ||
+                      (p.videos || []).some(isInlineDatabaseMedia)
+                  );
+                  const inlineImageCount = products.reduce(
+                    (acc, p) => acc + (p.images || []).filter(isInlineDatabaseMedia).length,
+                    0
+                  );
+                  const inlineVideoCount = products.reduce(
+                    (acc, p) => acc + (p.videos || []).filter(isInlineDatabaseMedia).length,
+                    0
+                  );
+                  const sectionInlineKeys = Object.entries(brandSettings.sectionVideos || {})
+                    .filter(([, url]) => isInlineDatabaseMedia(url))
+                    .map(([k]) => k);
+                  const totalInlineItems =
+                    inlineImageCount + inlineVideoCount + sectionInlineKeys.length;
+
+                  const handleMigrateAllToCloudinary = async () => {
+                    setMigrationError(null);
+                    setMigrationMessage(null);
+                    setIsMigratingToCloudinary(true);
+                    let migratedAssets = 0;
+                    let updatedProducts = 0;
+                    try {
+                      for (const prod of productsNeedingMigration) {
+                        const nextImages = [...(prod.images || [])];
+                        const nextVideos = [...(prod.videos || [])];
+                        let changed = false;
+
+                        for (let i = 0; i < nextImages.length; i++) {
+                          if (isInlineDatabaseMedia(nextImages[i])) {
+                            const url = await migrateStoredMediaUrlToCloudinary(
+                              nextImages[i],
+                              'image',
+                              'unitworld/products'
+                            );
+                            nextImages[i] = url;
+                            migratedAssets++;
+                            changed = true;
+                            setMigrationMessage(
+                              `Migrated ${migratedAssets}/${totalInlineItems} file(s) to Cloudinary...`
+                            );
+                          }
+                        }
+
+                        for (let i = 0; i < nextVideos.length; i++) {
+                          if (isInlineDatabaseMedia(nextVideos[i])) {
+                            const url = await migrateStoredMediaUrlToCloudinary(
+                              nextVideos[i],
+                              'video',
+                              'unitworld/videos'
+                            );
+                            nextVideos[i] = url;
+                            migratedAssets++;
+                            changed = true;
+                            setMigrationMessage(
+                              `Migrated ${migratedAssets}/${totalInlineItems} file(s) to Cloudinary...`
+                            );
+                          }
+                        }
+
+                        if (changed) {
+                          await onUpdateProduct(prod.id, {
+                            images: nextImages,
+                            videos: nextVideos,
+                            updatedAt: new Date().toISOString(),
+                          });
+                          updatedProducts++;
+                        }
+                      }
+
+                      if (sectionInlineKeys.length > 0) {
+                        const nextSectionVideos = { ...(brandSettings.sectionVideos || {}) };
+                        let secChanged = false;
+                        for (const key of sectionInlineKeys) {
+                          const current = nextSectionVideos[key];
+                          if (current && isInlineDatabaseMedia(current)) {
+                            nextSectionVideos[key] = await migrateStoredMediaUrlToCloudinary(
+                              current,
+                              'video',
+                              'unitworld/sections'
+                            );
+                            migratedAssets++;
+                            secChanged = true;
+                            setMigrationMessage(
+                              `Migrated ${migratedAssets}/${totalInlineItems} file(s) to Cloudinary...`
+                            );
+                          }
+                        }
+                        if (secChanged) {
+                          await onSaveBrandSettings({
+                            ...brandSettings,
+                            sectionVideos: nextSectionVideos,
+                          });
+                        }
+                      }
+
+                      setMigrationMessage(
+                        migratedAssets > 0
+                          ? `Done! Moved ${migratedAssets} media file(s) across ${updatedProducts} product(s) to Cloudinary CDN.`
+                          : 'All product and section media are already using lightweight URLs.'
+                      );
+                    } catch (err: any) {
+                      setMigrationError(
+                        err?.message || 'Cloudinary migration failed. Check your credentials and try again.'
+                      );
+                    } finally {
+                      setIsMigratingToCloudinary(false);
+                    }
+                  };
+
+                  return (
+                    <div className="p-4 sm:p-5 bg-white rounded-2xl border border-slate-200 shadow-2xs space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full ${
+                                cloudinaryStatus?.configured ? 'bg-emerald-500' : 'bg-amber-500'
+                              }`}
+                            />
+                            <h4 className="text-sm font-black text-slate-900">
+                              Cloudinary Media Storage{' '}
+                              {cloudinaryStatus?.configured
+                                ? `Connected${cloudinaryStatus.cloudName ? ` (${cloudinaryStatus.cloudName})` : ''}`
+                                : 'Setup Required'}
+                            </h4>
+                          </div>
+                          {cloudinaryStatus?.configured ? (
+                            <p className="text-xs text-slate-600">
+                              {totalInlineItems > 0
+                                ? `Found ${inlineImageCount} inline photo(s), ${inlineVideoCount} product video(s), and ${sectionInlineKeys.length} section video(s) still inside Firestore. Move them to Cloudinary to shrink database reads by over 90%.`
+                                : 'All loaded product photos and showcase videos are already stored as lightweight URLs.'}
+                            </p>
+                          ) : (
+                            <p className="text-xs text-slate-600">
+                              Add <code className="px-1 py-0.5 bg-slate-100 rounded text-[11px]">CLOUDINARY_CLOUD_NAME</code>,{' '}
+                              <code className="px-1 py-0.5 bg-slate-100 rounded text-[11px]">CLOUDINARY_API_KEY</code>, and{' '}
+                              <code className="px-1 py-0.5 bg-slate-100 rounded text-[11px]">CLOUDINARY_API_SECRET</code> in AI Studio Secrets and Vercel Environment Variables.
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => checkCloudinaryStatus().then(setCloudinaryStatus)}
+                            disabled={isMigratingToCloudinary}
+                            className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                          >
+                            Recheck
+                          </button>
+                          {totalInlineItems > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleMigrateAllToCloudinary}
+                              disabled={isMigratingToCloudinary || !cloudinaryStatus?.configured}
+                              className="py-2 px-4 bg-[#0284C7] hover:bg-[#0369a1] disabled:bg-slate-300 text-white text-xs font-black rounded-xl transition-colors flex items-center gap-2 cursor-pointer"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isMigratingToCloudinary ? 'animate-spin' : ''}`} />
+                              <span>
+                                {isMigratingToCloudinary
+                                  ? 'Migrating...'
+                                  : `Migrate ${totalInlineItems} to Cloudinary`}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {migrationMessage && (
+                        <div className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
+                          {migrationMessage}
+                        </div>
+                      )}
+                      {migrationError && (
+                        <div className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg">
+                          {migrationError}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Product Selection Bar */}
                 <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-2xs space-y-3">
@@ -1707,7 +1909,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           Upload Photos & Videos for "{currentSelectedProduct.title}"
                         </h4>
                         <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                          Select mobile photos (JPG, PNG, WEBP) or showcase videos (MP4, WebM, MOV — <strong>2MB max per video</strong>). Files are compressed & synced to Firestore so all visitors can view and play them.
+                          Select mobile photos (JPG, PNG, WEBP) or showcase videos (MP4, WebM, MOV — <strong>2MB max per video</strong>). Files upload straight to Cloudinary CDN and save lightweight URLs in Firestore.
                         </p>
                       </div>
 
@@ -1900,7 +2102,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                   }
                                   setSectionVideoBusyKey(sec.key);
                                   try {
-                                    const processed = await processMediaFile(file);
+                                    const processed = await processMediaFile(file, 'unitworld/sections');
                                     const nextVideos = {
                                       ...(brandSettings.sectionVideos || {}),
                                       [sec.key]: processed.url,

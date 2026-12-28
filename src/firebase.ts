@@ -496,7 +496,9 @@ function normalizeProductDoc(docId: string, raw: Partial<Product>): Product | nu
     prod.images = [];
   }
   if (Array.isArray(prod.videos)) {
-    prod.videos = prod.videos.filter((v): v is string => typeof v === 'string' && v.length > 0);
+    prod.videos = prod.videos.filter(
+      (v): v is string => typeof v === 'string' && v.length > 0 && !v.startsWith('idb:')
+    );
   }
   if (Array.isArray(prod.tags)) {
     prod.tags = prod.tags.filter((t): t is string => typeof t === 'string');
@@ -526,7 +528,7 @@ export async function getProductsFromDb(options?: { forceRefresh?: boolean }): P
 
   inFlightProductsFetch = (async () => {
     try {
-      const snap = await getDocs(query(collection(db, 'products'), limit(120)));
+      const snap = await getDocs(query(collection(db, 'products'), limit(250)));
       const loaded: Product[] = [];
       snap.forEach((d) => {
         const normalized = normalizeProductDoc(d.id, d.data() as Partial<Product>);

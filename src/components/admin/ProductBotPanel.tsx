@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Bot,
   Sparkles,
@@ -66,6 +66,7 @@ export const ProductBotPanel: React.FC<ProductBotPanelProps> = ({
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [history, setHistory] = useState<BotConvertedEntry[]>([]);
+  const visionPreviewMapRef = useRef<Map<string, string>>(new Map());
 
   const handleFilesSelected = async (files: FileList | File[]) => {
     const fileArr = Array.from(files).filter((f) => f.type.startsWith('image/'));
@@ -77,17 +78,19 @@ export const ProductBotPanel: React.FC<ProductBotPanelProps> = ({
     setErrorMsg(null);
     setIsProcessingImages(true);
     try {
-      const compressedList: string[] = [];
+      const uploadedUrls: string[] = [];
       for (const file of fileArr.slice(0, 6)) {
-        const dataUrl = await compressImageToDataUrl(file, 850, 0.75);
-        compressedList.push(dataUrl);
+        const previewDataUrl = await compressImageToDataUrl(file, 850, 0.75);
+        const processed = await processMediaFile(file, 'unitworld/products');
+        visionPreviewMapRef.current.set(processed.url, previewDataUrl);
+        uploadedUrls.push(processed.url);
       }
       setUploadedImages((prev) => {
-        const merged = [...prev, ...compressedList];
+        const merged = [...prev, ...uploadedUrls];
         return merged.filter((u, idx) => merged.indexOf(u) === idx).slice(0, 6);
       });
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to process uploaded image(s).');
+      setErrorMsg(err?.message || 'Failed to upload image(s) to Cloudinary.');
     } finally {
       setIsProcessingImages(false);
     }
@@ -141,8 +144,16 @@ export const ProductBotPanel: React.FC<ProductBotPanelProps> = ({
     fallbackVideos: string[]
   ): Promise<Product> => {
     const now = new Date().toISOString();
+    const cleanedFallback = fallbackImages.filter((u) => Boolean(u) && !u.startsWith('data:'));
+    const cleanedDraft = Array.isArray(draft.images)
+      ? draft.images.filter((u: string) => typeof u === 'string' && u.length > 0 && !u.startsWith('data:'))
+      : [];
     let finalImages: string[] =
-      Array.isArray(draft.images) && draft.images.length > 0
+      cleanedFallback.length > 0
+        ? cleanedFallback
+        : cleanedDraft.length > 0
+        ? cleanedDraft
+        : Array.isArray(draft.images) && draft.images.length > 0
         ? draft.images
         : fallbackImages.length > 0
         ? fallbackImages
@@ -223,9 +234,11 @@ export const ProductBotPanel: React.FC<ProductBotPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           description: trimmedDesc,
-          images: uploadedImages.map((img) =>
-            img.startsWith('data:') ? { dataUrl: img } : { url: img }
-          ),
+          images: uploadedImages.map((img) => {
+            const preview = visionPreviewMapRef.current.get(img);
+            if (preview) return { dataUrl: preview };
+            return img.startsWith('data:') ? { dataUrl: img } : { url: img };
+          }),
           overridePrice: overridePrice.trim() ? Number(overridePrice) : undefined,
           preferredCategory,
           locationHint: locationHint.trim() || undefined,
